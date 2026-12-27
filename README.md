@@ -26,6 +26,24 @@ Personal fork of [wezterm/wezterm](https://github.com/wezterm/wezterm).
     - Windows releases include `conpty.dll` and `OpenConsole.exe` alongside the WezTerm executables for Kitty graphics in local WSL sessions.
     - Mux render updates carry their image data with the affected lines, so fast redraws cannot invalidate a later image fetch. Update the mux client and server together.
 
+## Linux CLI on WSL
+
+On WSL x86_64, install the CLI from the fork's Homebrew tap:
+
+```sh
+brew install sg004baa/tap/wezterm-cli
+```
+
+Upgrade it with:
+
+```sh
+brew upgrade sg004baa/tap/wezterm-cli
+```
+
+If `wezterm` still runs another installation, check which executable comes first with `command -v wezterm` and put Homebrew's `bin` directory earlier in `PATH`.
+
+Release publishing requires the `HOMEBREW_TAP_TOKEN` secret. Give the token contents-write access to `sg004baa/homebrew-tap`.
+
 ---
 
 # Wez's Terminal

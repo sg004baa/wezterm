@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing v* tag to publish"
+        description: "Existing vX.Y.Z tag to publish"
         required: true
         type: string
+
+concurrency:
+  group: wezterm-homebrew-release
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -29,13 +33,15 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: "sccache"
       RUSTUP_WINDOWS_PATH_ADD_BIN: "1"
+    outputs:
+      cli-version: ${{ steps.cli-version.outputs.version }}
 
     steps:
       - name: "Validate release tag"
         shell: pwsh
         run: |
-          if ($env:RELEASE_TAG -notmatch '^v.+$') {
-            throw "Release tag must match v*: $env:RELEASE_TAG"
+          if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Release tag must match vX.Y.Z: $env:RELEASE_TAG"
           }
       - name: "Checkout release tag"
         uses: actions/checkout@v4
@@ -67,6 +73,15 @@ jobs:
         run: |
           PATH C:\Strawberry\perl\bin;%PATH%
           cargo build --release -p wezterm -p wezterm-gui -p wezterm-mux-server
+      - name: "Read Windows GUI ProductVersion"
+        id: cli-version
+        shell: pwsh
+        run: |
+          $version = (Get-Item target/release/wezterm-gui.exe).VersionInfo.ProductVersion
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Windows GUI executable has an empty ProductVersion"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
       - name: "Install cargo-nextest"
         uses: taiki-e/install-action@v2
         with:
@@ -88,19 +103,94 @@ jobs:
             target/release/conpty.dll
             target/release/OpenConsole.exe
 
+  linux:
+    if: github.repository == 'sg004baa/wezterm'
+    runs-on: ubuntu-22.04
+    outputs:
+      cli-version: ${{ steps.cli-version.outputs.version }}
+    steps:
+      - name: "Validate release tag"
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "Release tag must match vX.Y.Z: $RELEASE_TAG" >&2
+            exit 1
+          }
+      - name: "Checkout release tag"
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          submodules: recursive
+      - name: "Install project dependencies"
+        run: |
+          sudo apt-get update
+          ./get-deps
+      - name: "Install Rust"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "Build Linux CLI"
+        run: cargo build --locked --release -p wezterm
+      - name: "Package Linux CLI and Homebrew formula"
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          tar -czf release-assets/wezterm-cli-x86_64-unknown-linux-gnu.tar.gz -C target/release wezterm
+          bash ci/wezterm-cli-formula.sh "$RELEASE_TAG" release-assets/wezterm-cli-x86_64-unknown-linux-gnu.tar.gz > release-assets/wezterm-cli.rb
+      - name: "Read Linux CLI version"
+        id: cli-version
+        shell: bash
+        run: |
+          version="$(target/release/wezterm --version)"
+          case "$version" in
+            "wezterm "*) version="${version#wezterm }" ;;
+            *) echo "Unexpected wezterm --version output: $version" >&2; exit 1 ;;
+          esac
+          [[ -n "$version" ]] || { echo "wezterm --version returned an empty version" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: "Upload Linux CLI assets"
+        uses: actions/upload-artifact@v4
+        with:
+          name: wezterm-cli-linux
+          if-no-files-found: error
+          path: |
+            release-assets/wezterm-cli-x86_64-unknown-linux-gnu.tar.gz
+            release-assets/wezterm-cli.rb
+
   publish:
     if: github.repository == 'sg004baa/wezterm'
-    needs: build
+    needs: [build, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-
     steps:
       - name: "Download Windows release files"
         uses: actions/download-artifact@v4
         with:
           name: "fork-windows-executables"
           path: release-assets
+      - name: "Download Linux CLI archive"
+        uses: actions/download-artifact@v4
+        with:
+          name: wezterm-cli-linux
+          path: release-assets
+      - name: "Compare Windows and Linux CLI versions"
+        shell: bash
+        env:
+          WINDOWS_VERSION: ${{ needs.build.outputs.cli-version }}
+          LINUX_VERSION: ${{ needs.linux.outputs.cli-version }}
+        run: |
+          if [[ -z "$WINDOWS_VERSION" || -z "$LINUX_VERSION" || "$WINDOWS_VERSION" != "$LINUX_VERSION" ]]; then
+            echo "Windows GUI ProductVersion '$WINDOWS_VERSION' does not match Linux CLI version '$LINUX_VERSION'" >&2
+            exit 1
+          fi
+      - name: "Require Homebrew tap token"
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "HOMEBREW_TAP_TOKEN is required to publish the Homebrew formula." >&2
+            exit 1
+          fi
       - name: "Create release if needed"
         shell: bash
         env:
@@ -122,4 +212,43 @@ jobs:
             release-assets/wezterm-mux-server.exe \
             release-assets/conpty.dll \
             release-assets/OpenConsole.exe \
+            release-assets/wezterm-cli-x86_64-unknown-linux-gnu.tar.gz \
             --clobber
+      - name: "Checkout Homebrew tap"
+        uses: actions/checkout@v4
+        with:
+          repository: sg004baa/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - name: "Update Homebrew formula"
+        shell: bash
+        working-directory: homebrew-tap
+        env:
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          formula="Formula/wezterm-cli.rb"
+          candidate_version="${RELEASE_TAG#v}"
+          if [[ -f "$formula" ]]; then
+            current_version="$(sed -nE 's/^[[:space:]]*version "([^"]+)".*/\1/p' "$formula" | head -n 1)"
+            if [[ -z "$current_version" ]]; then
+              echo "Existing Homebrew formula has no parseable version." >&2
+              exit 1
+            fi
+            if [[ "$current_version" != "$candidate_version" ]]; then
+              newest_version="$(printf '%s\n%s\n' "$current_version" "$candidate_version" | sort -V | tail -n 1)"
+              if [[ "$newest_version" == "$current_version" ]]; then
+                echo "Tap formula is already newer; refusing to downgrade it."
+                exit 0
+              fi
+            fi
+          fi
+          cp ../release-assets/wezterm-cli.rb "$formula"
+          git add -- "$formula"
+          if git diff --cached --quiet -- "$formula"; then
+            echo "Formula is unchanged."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update wezterm-cli to $RELEASE_TAG"
+          git push
