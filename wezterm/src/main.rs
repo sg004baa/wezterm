@@ -317,7 +317,14 @@ impl ImgCatCommand {
         &self,
         info: ImageInfo,
         term_size: ScreenSize,
-    ) -> (usize, usize) {
+    ) -> anyhow::Result<(usize, usize)> {
+        if term_size.xpixel == 0 || term_size.ypixel == 0 {
+            return Err(anyhow!(
+                "terminal cell pixel dimensions must be non-zero (xpixel={}, ypixel={})",
+                term_size.xpixel,
+                term_size.ypixel
+            ));
+        }
         let physical_cols = term_size.cols;
         let physical_rows = term_size.rows;
         let cell_pixel_width = term_size.xpixel;
@@ -380,7 +387,7 @@ impl ImgCatCommand {
         };
 
         // And convert to cells
-        (width / cell_pixel_width, height / cell_pixel_height)
+        Ok((width / cell_pixel_width, height / cell_pixel_height))
     }
 
     fn image_dimensions(data: &[u8]) -> anyhow::Result<ImageInfo> {
@@ -521,11 +528,11 @@ impl ImgCatCommand {
         // explicitly after we've drawn things.
         // We can only do this reasonably sanely if we aren't setting
         // the absolute position.
-        let needs_force_cursor_move = !self.no_move_cursor && !self.position.is_some() && (is_tmux || is_conpty)
-            // We can only use forced movement if we know the pixel geometry
-            && (term_size.xpixel != 0 && term_size.ypixel != 0);
+        let needs_force_cursor_move =
+            !self.no_move_cursor && self.position.is_none() && (is_tmux || is_conpty);
 
         term.set_cooked_mode()?;
+        let image_dims = self.compute_image_cell_dimensions(image_info, term_size)?;
 
         let save_cursor = Esc::Code(EscCode::DecSaveCursorPosition);
         let restore_cursor = Esc::Code(EscCode::DecRestoreCursorPosition);
@@ -539,8 +546,6 @@ impl ImgCatCommand {
             );
             print!("{save_cursor}{csi}");
         }
-
-        let image_dims = self.compute_image_cell_dimensions(image_info, term_size);
 
         if let ((_cursor_x, cursor_y), true) = (image_dims, needs_force_cursor_move) {
             // Before we emit the image, we need to emit some new lines so that
@@ -809,5 +814,54 @@ fn delegate_to_gui(saver: UmaskSaver) -> anyhow::Result<()> {
         let status = child.wait()?;
         let code = status.code().unwrap_or(1);
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image_command() -> ImgCatCommand {
+        ImgCatCommand::parse_from(["wezterm"])
+    }
+
+    fn image_info() -> ImageInfo {
+        ImageInfo {
+            width: 100,
+            height: 50,
+            format: image::ImageFormat::Png,
+        }
+    }
+
+    fn term_size(xpixel: usize, ypixel: usize) -> ScreenSize {
+        ScreenSize {
+            cols: 80,
+            rows: 24,
+            xpixel,
+            ypixel,
+        }
+    }
+
+    #[test]
+    fn imgcat_rejects_zero_cell_pixel_dimensions() {
+        let command = image_command();
+        for (xpixel, ypixel) in [(0, 20), (10, 0), (0, 0)] {
+            let error = command
+                .compute_image_cell_dimensions(image_info(), term_size(xpixel, ypixel))
+                .unwrap_err();
+
+            assert!(error
+                .to_string()
+                .contains(&format!("xpixel={xpixel}, ypixel={ypixel}")));
+        }
+    }
+
+    #[test]
+    fn imgcat_computes_cell_dimensions_for_valid_terminal_geometry() {
+        let dimensions = image_command()
+            .compute_image_cell_dimensions(image_info(), term_size(10, 20))
+            .unwrap();
+
+        assert_eq!(dimensions, (10, 2));
     }
 }
