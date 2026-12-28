@@ -11,23 +11,13 @@ on:
       - "async_ossl/**"
       - "termwiz/**"
       - ".github/workflows/wezterm_ssh.yml"
-  push:
-    branches:
-      - main
-    paths:
-      - "wezterm-ssh/**"
-      - "filedescriptor/**"
-      - "pty/**"
-      - "async_ossl/**"
-      - "termwiz/**"
-      - ".github/workflows/wezterm_ssh.yml"
 
 jobs:
   build-wezterm-ssh-feature-libssh-rs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v5
       - name: "Install Rust"
         uses: dtolnay/rust-toolchain@stable
       - name: "Cache cargo"
@@ -49,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v5
       - name: "Install Rust"
         uses: dtolnay/rust-toolchain@stable
       - name: "Cache cargo"

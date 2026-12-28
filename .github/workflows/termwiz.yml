@@ -13,18 +13,6 @@ on:
       - "vtparse/**"
       - ".github/workflows/termwiz.yml"
       - "ci/regen-binary-terminfo.sh"
-  push:
-    branches:
-      - main
-    paths:
-      - "termwiz/**"
-      - "bidi/**"
-      - "wezterm-dynamic/**"
-      - "color-types/**"
-      - "filedescriptor/**"
-      - "vtparse/**"
-      - ".github/workflows/termwiz.yml"
-      - "ci/regen-binary-terminfo.sh"
 
 jobs:
   check-terminfo:
@@ -56,7 +44,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v5
       - name: "Install Rust"
         uses: dtolnay/rust-toolchain@stable
       - name: "Cache cargo"
