@@ -1,0 +1,31 @@
+name: linux-cli
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - ".cargo/config.toml"
+      - ".github/workflows/linux-cli.yml"
+      - "get-deps"
+      - "termwiz/data/wezterm.terminfo"
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install project dependencies
+        run: |
+          sudo apt-get update
+          ./get-deps
+      - name: Test Linux CLI and termwiz
+        run: cargo test --locked -p wezterm -p termwiz --lib --bins
