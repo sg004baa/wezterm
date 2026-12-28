@@ -8,6 +8,11 @@ use std::io::{Read, Write};
 const TMUX_BEGIN: &str = "\u{1b}Ptmux;\u{1b}";
 const TMUX_END: &str = "\u{1b}\\";
 
+/// Returns true when running on a platform that may use ConPTY.
+pub fn may_be_conpty() -> bool {
+    cfg!(windows) || (cfg!(target_os = "linux") && std::env::var_os("WSL_DISTRO_NAME").is_some())
+}
+
 /// Represents a terminal name and version.
 /// The name XtVersion is because this value is produced
 /// by querying the terminal using the XTVERSION escape
@@ -170,18 +175,12 @@ impl<'a> ProbeCapabilities<'a> {
             write!(self.write, "{TMUX_BEGIN}{query_pixels}{TMUX_END}")?;
         }
 
-        let is_wsl = cfg!(target_os = "linux") && std::env::var_os("WSL_DISTRO_NAME").is_some();
-        if is_tmux || cfg!(windows) || is_wsl {
+        if is_tmux || may_be_conpty() {
             self.write.flush()?;
-            // I really wanted to avoid a delay here, but tmux and conpty will
-            // both re-order the response to dev_attributes before sending the
-            // response for the passthru of query_pixels if we don't delay.
-            // The delay is potentially imperfect for things like a laggy ssh
-            // connection. The consequence of the timing being wrong is that
-            // we won't be able to reason about the pixel dimensions, which is
-            // "OK", but that was kinda the whole point of probing this way
-            // vs. termios.
-
+            // tmux and ConPTY can send the device-attributes response before
+            // the pixel-size response. Delay so the pixel dimensions are
+            // available before probing completes; otherwise they may remain
+            // unknown.
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
