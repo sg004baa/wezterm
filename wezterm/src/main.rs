@@ -5,8 +5,8 @@ use clap_complete::{generate as generate_completion, shells, Generator as Comple
 use config::{wezterm_version, ConfigHandle};
 use mux::Mux;
 use std::ffi::OsString;
-use std::io::Read;
-use termwiz::caps::Capabilities;
+use std::io::{Read, Write};
+use termwiz::caps::{probed::may_be_conpty, Capabilities};
 use termwiz::escape::esc::{Esc, EscCode};
 use termwiz::escape::OneBased;
 use termwiz::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
@@ -317,7 +317,14 @@ impl ImgCatCommand {
         &self,
         info: ImageInfo,
         term_size: ScreenSize,
-    ) -> (usize, usize) {
+    ) -> anyhow::Result<(usize, usize)> {
+        if term_size.xpixel == 0 || term_size.ypixel == 0 {
+            return Err(anyhow!(
+                "terminal cell pixel dimensions must be non-zero (xpixel={}, ypixel={})",
+                term_size.xpixel,
+                term_size.ypixel
+            ));
+        }
         let physical_cols = term_size.cols;
         let physical_rows = term_size.rows;
         let cell_pixel_width = term_size.xpixel;
@@ -380,7 +387,10 @@ impl ImgCatCommand {
         };
 
         // And convert to cells
-        (width / cell_pixel_width, height / cell_pixel_height)
+        Ok((
+            width.div_ceil(cell_pixel_width),
+            height.div_ceil(cell_pixel_height),
+        ))
     }
 
     fn image_dimensions(data: &[u8]) -> anyhow::Result<ImageInfo> {
@@ -511,21 +521,8 @@ impl ImgCatCommand {
 
         let is_tmux = xt_version.is_tmux();
 
-        // TODO: ideally we'd do some kind of probing to see if conpty
-        // is in the mix. For now we just assume that if we are on windows
-        // then it must be in there somewhere.
-        let is_conpty = cfg!(windows);
-
-        // Not all systems understand that the cursor should move as
-        // part of processing the image escapes, so we need to move it
-        // explicitly after we've drawn things.
-        // We can only do this reasonably sanely if we aren't setting
-        // the absolute position.
-        let needs_force_cursor_move = !self.no_move_cursor && !self.position.is_some() && (is_tmux || is_conpty)
-            // We can only use forced movement if we know the pixel geometry
-            && (term_size.xpixel != 0 && term_size.ypixel != 0);
-
         term.set_cooked_mode()?;
+        let (_, image_rows) = self.compute_image_cell_dimensions(image_info, term_size)?;
 
         let save_cursor = Esc::Code(EscCode::DecSaveCursorPosition);
         let restore_cursor = Esc::Code(EscCode::DecRestoreCursorPosition);
@@ -540,20 +537,23 @@ impl ImgCatCommand {
             print!("{save_cursor}{csi}");
         }
 
-        let image_dims = self.compute_image_cell_dimensions(image_info, term_size);
+        // ConPTY and tmux don't account for the rows occupied by the image.
+        let cursor_rows = if !self.no_move_cursor
+            && self.position.is_none()
+            && (is_tmux || may_be_conpty())
+            && (2..=term_size.rows).contains(&image_rows)
+        {
+            image_rows - 1
+        } else {
+            0
+        };
 
-        if let ((_cursor_x, cursor_y), true) = (image_dims, needs_force_cursor_move) {
-            // Before we emit the image, we need to emit some new lines so that
-            // if the image would scroll the display, things end up in the right place
-            let new_lines = "\n".repeat(cursor_y);
-            print!("{new_lines}");
-
-            // and move back up again.
-            // Note that we lose the x cursor position and land back in the first
-            // column as a result of doing this.
+        if cursor_rows > 0 {
+            print!("{}", "\n".repeat(cursor_rows));
+            std::io::stdout().flush()?;
             term.render(&[Change::CursorPosition {
                 x: Position::Absolute(0),
-                y: Position::Relative(-1 * (cursor_y as isize)),
+                y: Position::Relative(-(cursor_rows as isize)),
             }])?;
         }
 
@@ -565,7 +565,7 @@ impl ImgCatCommand {
                 height: self.height.unwrap_or_default(),
                 preserve_aspect_ratio: !self.no_preserve_aspect_ratio,
                 inline: true,
-                do_not_move_cursor: self.no_move_cursor,
+                do_not_move_cursor: self.no_move_cursor || cursor_rows > 0,
                 data,
             },
         )));
@@ -573,16 +573,17 @@ impl ImgCatCommand {
             .tmux_passthru
             .unwrap_or_default()
             .encode(osc.to_string());
-        println!("{encoded}");
+        print!("{encoded}");
 
-        if let ((_cursor_x, cursor_y), true) = (image_dims, needs_force_cursor_move) {
-            // tell the terminal that doesn't fully understand the image sequence
-            // to move the cursor to where it should end up
+        if cursor_rows > 0 {
+            std::io::stdout().flush()?;
             term.render(&[Change::CursorPosition {
                 x: Position::Absolute(0),
-                y: Position::Relative(cursor_y as isize),
+                y: Position::Relative(cursor_rows as isize),
             }])?;
-        } else if self.position.is_some() {
+        }
+        println!();
+        if self.position.is_some() {
             print!("{restore_cursor}");
         }
 
@@ -809,5 +810,88 @@ fn delegate_to_gui(saver: UmaskSaver) -> anyhow::Result<()> {
         let status = child.wait()?;
         let code = status.code().unwrap_or(1);
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image_command() -> ImgCatCommand {
+        ImgCatCommand::parse_from(["wezterm"])
+    }
+
+    fn image_info() -> ImageInfo {
+        ImageInfo {
+            width: 100,
+            height: 50,
+            format: image::ImageFormat::Png,
+        }
+    }
+
+    fn term_size(xpixel: usize, ypixel: usize) -> ScreenSize {
+        ScreenSize {
+            cols: 80,
+            rows: 24,
+            xpixel,
+            ypixel,
+        }
+    }
+
+    #[test]
+    fn imgcat_rejects_zero_cell_pixel_dimensions() {
+        let command = image_command();
+        for (xpixel, ypixel) in [(0, 20), (10, 0), (0, 0)] {
+            let error = command
+                .compute_image_cell_dimensions(image_info(), term_size(xpixel, ypixel))
+                .unwrap_err();
+
+            assert!(error
+                .to_string()
+                .contains(&format!("xpixel={xpixel}, ypixel={ypixel}")));
+        }
+    }
+
+    #[test]
+    fn imgcat_computes_cell_dimensions_for_valid_terminal_geometry() {
+        let dimensions = image_command()
+            .compute_image_cell_dimensions(image_info(), term_size(10, 20))
+            .unwrap();
+
+        assert_eq!(dimensions, (10, 3));
+    }
+
+    #[test]
+    fn imgcat_cell_rows_round_up_exact_partial_single_and_scaled_images() {
+        let command = image_command();
+        let dimensions = |height| {
+            command
+                .compute_image_cell_dimensions(
+                    ImageInfo {
+                        height,
+                        ..image_info()
+                    },
+                    term_size(10, 20),
+                )
+                .unwrap()
+        };
+
+        assert_eq!(dimensions(40).1, 2);
+        assert_eq!(dimensions(41).1, 3);
+        assert_eq!(dimensions(1).1, 1);
+        assert_eq!(
+            command
+                .compute_image_cell_dimensions(
+                    ImageInfo {
+                        width: 1000,
+                        height: 1000,
+                        ..image_info()
+                    },
+                    term_size(10, 20),
+                )
+                .unwrap()
+                .1,
+            24
+        );
     }
 }

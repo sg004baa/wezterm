@@ -8,6 +8,11 @@ use std::io::{Read, Write};
 const TMUX_BEGIN: &str = "\u{1b}Ptmux;\u{1b}";
 const TMUX_END: &str = "\u{1b}\\";
 
+/// Returns true when running on a platform that may use ConPTY.
+pub fn may_be_conpty() -> bool {
+    cfg!(windows) || (cfg!(target_os = "linux") && std::env::var_os("WSL_DISTRO_NAME").is_some())
+}
+
 /// Represents a terminal name and version.
 /// The name XtVersion is because this value is produced
 /// by querying the terminal using the XTVERSION escape
@@ -53,6 +58,27 @@ mod test {
         ] {
             let version = XtVersion(input.to_string());
             assert_eq!(version.name_and_version(), result, "{input}");
+        }
+    }
+
+    #[test]
+    fn test_screen_size_pixel_response_fields() {
+        for (pixel_response, expected_pixels) in [
+            ("\x1b[6;;8t", (0, 0)),
+            ("\x1b[6;0;8t", (0, 0)),
+            ("\x1b[?1;2c\x1b[6;16;8t", (0, 0)),
+            ("\x1b[6;16;8t", (8, 16)),
+        ] {
+            let responses = format!(
+                "\x1bP>|WezTerm test\x1b\\\x1b[?1;2c\x1b[8;24;80t{pixel_response}\x1b[?1;2c"
+            );
+            let mut read = std::io::Cursor::new(responses.into_bytes());
+            let mut write = Vec::new();
+            let size = ProbeCapabilities::new(&mut read, &mut write)
+                .screen_size()
+                .unwrap();
+
+            assert_eq!((size.xpixel, size.ypixel), expected_pixels);
         }
     }
 }
@@ -149,17 +175,12 @@ impl<'a> ProbeCapabilities<'a> {
             write!(self.write, "{TMUX_BEGIN}{query_pixels}{TMUX_END}")?;
         }
 
-        if is_tmux || cfg!(windows) {
+        if is_tmux || may_be_conpty() {
             self.write.flush()?;
-            // I really wanted to avoid a delay here, but tmux and conpty will
-            // both re-order the response to dev_attributes before sending the
-            // response for the passthru of query_pixels if we don't delay.
-            // The delay is potentially imperfect for things like a laggy ssh
-            // connection. The consequence of the timing being wrong is that
-            // we won't be able to reason about the pixel dimensions, which is
-            // "OK", but that was kinda the whole point of probing this way
-            // vs. termios.
-
+            // tmux and ConPTY can send the device-attributes response before
+            // the pixel-size response. Delay so the pixel dimensions are
+            // available before probing completes; otherwise they may remain
+            // unknown.
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
 
@@ -208,13 +229,11 @@ impl<'a> ProbeCapabilities<'a> {
                                 }
                             }
                             Window::ReportCellSizePixelsResponse { width, height } => {
-                                let width = width.unwrap_or(1);
-                                let height = height.unwrap_or(1);
-                                if width > 0 && height > 0 {
-                                    let width = width as usize;
-                                    let height = height as usize;
-                                    size.xpixel = width;
-                                    size.ypixel = height;
+                                if let (Some(width), Some(height)) = (width, height) {
+                                    if width > 0 && height > 0 {
+                                        size.xpixel = width as usize;
+                                        size.ypixel = height as usize;
+                                    }
                                 }
                             }
                             _ => {
